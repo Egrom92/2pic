@@ -83,7 +83,8 @@ final class ScrollCapturer {
               let first = try? await grabber.grab() else { Log.error("scroll", "could not capture the region"); return nil }
         Log.info("scroll", "start: region \(Int(rect.width))×\(Int(rect.height)) pt, frame \(first.width)×\(first.height) px, "
                  + "app under it: \(WindowList.app(at: center) ?? "?")")
-        let stitcher = Stitcher(maxHeight: 16000)
+        // Length limit by memory: about 64 million pixels (256 MB), at least 16 000 rows, at most 60 000.
+        let stitcher = Stitcher(maxHeight: min(60_000, max(16_000, 64_000_000 / max(1, first.width))))
         dump(first, 1)
         _ = stitcher.add(first, requestedShift: 0)
         var glued: CGImage? = first   // the frame the stitcher compares the next one with

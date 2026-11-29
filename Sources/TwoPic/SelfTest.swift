@@ -140,6 +140,43 @@ enum SelfTest {
             let ui = try await Capture.screen(screen, cursor: false)
             ov.close()
             try write(ui, a[1])
+        case "split":   // split IN.png OUTDIR — result editor: C cuts into pieces, a cut is moved, ⌘C copies the pieces
+            guard let img = NSBitmapImageRep(data: try Data(contentsOf: URL(fileURLWithPath: a[0])))?.cgImage else {
+                throw Failure(description: "read \(a[0])")
+            }
+            let out = a[1]
+            let ov = OverlayController(screen: screen, base: img, mode: .editResult, windows: [], pxPerPt: screen.backingScaleFactor)
+            app.present(ov)
+            let c = ov.canvas
+            try await Task.sleep(nanoseconds: 400_000_000)
+            c.toggleSplit(via: "selftest")
+            log("auto cuts: \(c.cuts ?? []) → pieces \(c.renderPieces().map { "\($0.width)x\($0.height)" })")
+            try await Task.sleep(nanoseconds: 500_000_000)
+            if let shot = UICheck.snapshot(c) { try write(shot, "\(out)/editor.png") }
+            if let first = c.cuts?.first {
+                c.debugMoveCut(0, to: first + 200)
+                log("moved cut 0 by +200: \(c.cuts ?? []) → \(c.renderPieces().map { "\($0.width)x\($0.height)" })")
+            }
+            for (i, piece) in c.renderPieces().enumerated() { try write(piece, "\(out)/piece\(i + 1).png") }
+            try Output.copy(pieces: c.renderPieces(), pxPerPt: c.pxPerPt, full: true)
+            let urls = NSPasteboard.general.readObjects(forClasses: [NSURL.self]) as? [URL] ?? []
+            log("clipboard: \(urls.map(\.lastPathComponent)), exist: \(urls.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })")
+            if let shot = UICheck.snapshot(c) { try write(shot, "\(out)/editor-moved.png") }
+            c.toggleSplit(via: "selftest")
+            log("after C again: cuts \(String(describing: c.cuts)), pieces \(c.renderPieces().count)")
+            ov.close()
+            // Taller than a GPU texture (16 384 px): shown in strips, scrolled to the middle and to the end.
+            let tallCtx = Stitcher.context(img.width, img.height * 5, img.colorSpace)!
+            for k in 0..<5 { tallCtx.draw(img, in: CGRect(x: 0, y: k * img.height, width: img.width, height: img.height)) }
+            let ov2 = OverlayController(screen: screen, base: tallCtx.makeImage()!, mode: .editResult, windows: [],
+                                        pxPerPt: screen.backingScaleFactor)
+            app.present(ov2)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            for (name, f) in [("tall-top", 0.0), ("tall-middle", 0.5), ("tall-end", 1.0)] {
+                ov2.canvas.debugScroll(to: f)
+                if let shot = UICheck.snapshot(ov2.canvas) { try write(shot, "\(out)/\(name).png") }
+            }
+            ov2.close()
         case "status":
             log("bundle \(Bundle.main.bundlePath), login item status \(SMAppService.mainApp.status.rawValue) (1 = enabled), save folder «\(Settings.saveFolderName)», localization \(Bundle.main.preferredLocalizations)")
         case "record":   // record X Y W H OUTDIR — 3 s video with cursor moves and two bubbles, then frames

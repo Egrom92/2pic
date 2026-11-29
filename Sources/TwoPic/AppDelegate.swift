@@ -291,31 +291,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         overlay = nil
         restoreFocus()
         let pxPerPt = canvas.pxPerPt
+        let full = canvas.mode == .editResult   // scrolling captures always keep full resolution
         switch outcome {
         case .cancel:
             break
         case .copy:
             DispatchQueue.main.async {
-                guard let img = canvas.render() else {
+                let pieces = canvas.renderPieces()
+                guard let img = pieces.first else {
                     Log.warn("output", "copy: empty selection")
                     Toast.show("Нечего копировать: выделение пустое")
                     return
                 }
-                Output.copy(img, pxPerPt: pxPerPt)
-                Log.info("output", "copied \(img.width)×\(img.height) px")
+                if pieces.count == 1 {
+                    Output.copy(img, pxPerPt: pxPerPt, full: full)
+                    Log.info("output", "copied \(img.width)×\(img.height) px")
+                    return
+                }
+                do {
+                    try Output.copy(pieces: pieces, pxPerPt: pxPerPt, full: full)
+                    Usage.count("split.copy")
+                    Usage.measure("split.pieces", Double(pieces.count))
+                    Log.info("output", "copied \(pieces.count) pieces: \(pieces.map { "\($0.width)×\($0.height)" }.joined(separator: ", ")) px")
+                    Toast.show("Скопировано частей: \(pieces.count) — вставьте ⌘V")
+                } catch {
+                    Log.error("output", "copy of \(pieces.count) pieces failed: \(error)")
+                    Toast.show("Не удалось скопировать части: \(error.localizedDescription)")
+                }
             }
         case .save:
             DispatchQueue.main.async {
-                guard let img = canvas.render() else {
+                let pieces = canvas.renderPieces()
+                guard let img = pieces.first else {
                     Log.warn("output", "save: empty selection")
                     Toast.show("Нечего сохранять: выделение пустое")
                     return
                 }
                 do {
-                    let url = try Output.save(img, pxPerPt: pxPerPt)
+                    let urls = try Output.save(pieces, pxPerPt: pxPerPt, full: full)
                     Usage.count("save.ok")
-                    Log.info("output", "saved \(img.width)×\(img.height) px as \(url.lastPathComponent) in «\(Settings.saveFolderName)»")
-                    Toast.show("Сохранено в «\(Settings.saveFolderName)»: \(url.lastPathComponent)")
+                    if urls.count == 1 {
+                        Log.info("output", "saved \(img.width)×\(img.height) px as \(urls[0].lastPathComponent) in «\(Settings.saveFolderName)»")
+                        Toast.show("Сохранено в «\(Settings.saveFolderName)»: \(urls[0].lastPathComponent)")
+                    } else {
+                        Usage.count("split.save")
+                        Log.info("output", "saved \(urls.count) pieces in «\(Settings.saveFolderName)»")
+                        Toast.show("Сохранено частей: \(urls.count), в «\(Settings.saveFolderName)»")
+                    }
                 } catch {
                     Usage.count("save.error")
                     Log.error("output", "save to «\(Settings.saveFolderName)» failed: \(error)")
