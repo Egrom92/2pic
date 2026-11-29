@@ -98,11 +98,13 @@ class ButtonStrip: NSView {
 final class ToolbarView: ButtonStrip {
     private var toolButtons: [(Tool, ToolButton)] = []
     private var cropButton: ToolButton!
+    private var splitButton: ToolButton?
     private(set) var styleButton: ToolButton!
     private var styleColor = MarkStyle.colors[0]
     private var styleSize = 1
 
-    init(record: Bool, onTool: @escaping (Tool?) -> Void, onStyle: @escaping () -> Void,
+    /// `split`: the result of a scrolling capture, where C cuts it into pieces instead of moving the frame.
+    init(record: Bool, split: Bool = false, onSplit: @escaping () -> Void = {}, onTool: @escaping (Tool?) -> Void, onStyle: @escaping () -> Void,
          onUndo: @escaping () -> Void, onRedo: @escaping () -> Void, onCopyText: @escaping () -> Void,
          onRecord: @escaping () -> Void, onSave: @escaping () -> Void, onCancel: @escaping () -> Void,
          onCopy: @escaping () -> Void) {
@@ -117,6 +119,11 @@ final class ToolbarView: ButtonStrip {
         ]
         cropButton = ToolButton(symbol: "crop", tip: "Выделение: сдвинуть или выделить заново  C") { onTool(nil) }
         var items: [NSView?] = [cropButton, nil]
+        if split {
+            let b = ToolButton(symbol: "scissors", tip: "Разрезать на части  C  ·  скопировать частями  ⌘⇧C", action: onSplit)
+            splitButton = b
+            items = [b, nil]
+        }
         for (t, sym, tip) in tools {
             let b = ToolButton(symbol: sym, tip: tip) { onTool(t) }
             toolButtons.append((t, b))
@@ -145,9 +152,10 @@ final class ToolbarView: ButtonStrip {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(tool: Tool?) {
+    func show(tool: Tool?, split: Bool = false) {
         for (t, b) in toolButtons { b.isOn = (t == tool) }
         cropButton.isOn = (tool == nil)
+        splitButton?.isOn = split
     }
 
     func setStyle(color: CGColor, size: Int) {

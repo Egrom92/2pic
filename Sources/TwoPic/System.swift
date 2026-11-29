@@ -236,9 +236,10 @@ enum Output {
     }
 
     /// With Settings.compact: the picture brought down to 1 pixel per point (Retina 2× → 1×), the cheapest size
-    /// at which text still reads as on a regular display. Otherwise (or on a 1× screen) unchanged.
-    static func compacted(_ img: CGImage, pxPerPt: CGFloat) -> (image: CGImage, pxPerPt: CGFloat) {
-        guard Settings.compact, pxPerPt > 1.01 else { return (img, pxPerPt) }
+    /// at which text still reads as on a regular display. Otherwise (or on a 1× screen, or `full`) unchanged.
+    /// `full`: scrolling captures, which are long text where every pixel counts, always keep full resolution.
+    static func compacted(_ img: CGImage, pxPerPt: CGFloat, full: Bool = false) -> (image: CGImage, pxPerPt: CGFloat) {
+        guard Settings.compact, !full, pxPerPt > 1.01 else { return (img, pxPerPt) }
         let w = max(1, Int((CGFloat(img.width) / pxPerPt).rounded())), h = max(1, Int((CGFloat(img.height) / pxPerPt).rounded()))
         let cs = img.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
@@ -252,8 +253,8 @@ enum Output {
     private static var tiffProvider: TIFFProvider?
 
     /// PNG goes on the clipboard right away; TIFF (for old apps) is produced only if someone asks.
-    static func copy(_ img: CGImage, pxPerPt: CGFloat) {
-        let (img, pxPerPt) = compacted(img, pxPerPt: pxPerPt)
+    static func copy(_ img: CGImage, pxPerPt: CGFloat, full: Bool = false) {
+        let (img, pxPerPt) = compacted(img, pxPerPt: pxPerPt, full: full)
         guard let png = encode(img, type: .png, dpi: 72 * pxPerPt) else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -286,16 +287,57 @@ enum Output {
 
     /// Writes the picture (PNG or JPEG, see Settings) to the save folder and returns where it went.
     @discardableResult
-    static func save(_ img: CGImage, pxPerPt: CGFloat) throws -> URL {
+    static func save(_ img: CGImage, pxPerPt: CGFloat, full: Bool = false) throws -> URL {
+        try save([img], pxPerPt: pxPerPt, full: full)[0]
+    }
+
+    /// Several pieces of one picture: "2pic <date> (1 из 3).png" and so on, in order.
+    static func save(_ pieces: [CGImage], pxPerPt: CGFloat, full: Bool = false) throws -> [URL] {
         let fmt = Settings.imageFormat
-        let (img, pxPerPt) = compacted(img, pxPerPt: pxPerPt)
-        let quality = Settings.compact ? 0.7 : 0.9
-        guard let data = encode(img, type: fmt.type, dpi: 72 * pxPerPt, quality: fmt == .jpeg ? quality : nil) else {
-            throw SaveError.encode
+        let quality = Settings.compact && !full ? 0.7 : 0.9
+        let first = newFileURL(ext: fmt.ext)
+        let base = first.deletingPathExtension().lastPathComponent
+        var urls: [URL] = []
+        for (i, piece) in pieces.enumerated() {
+            let (img, ppp) = compacted(piece, pxPerPt: pxPerPt, full: full)
+            guard let data = encode(img, type: fmt.type, dpi: 72 * ppp, quality: fmt == .jpeg ? quality : nil) else {
+                throw SaveError.encode
+            }
+            let url = pieces.count == 1 ? first
+                : first.deletingLastPathComponent().appendingPathComponent("\(base) (\(i + 1) из \(pieces.count)).\(fmt.ext)")
+            try data.write(to: url)
+            urls.append(url)
         }
-        let url = newFileURL(ext: fmt.ext)
-        try data.write(to: url)
-        return url
+        return urls
+    }
+
+    /// Several pictures on the clipboard at once, as PNG files (the way Finder copies files): ⌘V in a messenger
+    /// or a chat attaches all of them, in order. The files live in 2pic's cache; older sets are removed.
+    static func copy(pieces: [CGImage], pxPerPt: CGFloat, full: Bool = false) throws {
+        let fm = FileManager.default
+        let root = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("local.2pic/Clipboard")
+        if let old = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for d in old where ((try? d.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+                < Date().addingTimeInterval(-86_400) {
+                try? fm.removeItem(at: d)
+            }
+        }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd 'в' HH.mm.ss"
+        let stamp = f.string(from: Date())
+        let dir = root.appendingPathComponent("\(stamp) \(UUID().uuidString.prefix(6))")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var urls: [NSURL] = []
+        for (i, piece) in pieces.enumerated() {
+            let (img, ppp) = compacted(piece, pxPerPt: pxPerPt, full: full)
+            guard let png = encode(img, type: .png, dpi: 72 * ppp) else { throw SaveError.encode }
+            let url = dir.appendingPathComponent("2pic \(stamp) (\(i + 1) из \(pieces.count)).png")
+            try png.write(to: url)
+            urls.append(url as NSURL)
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects(urls)
     }
 
     /// Puts plain text on the clipboard.

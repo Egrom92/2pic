@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Stitch
 
 enum OverlayMode { case capture, scrollSelect, editResult }
 
@@ -32,6 +33,8 @@ private enum Drag {
     case move(CGPoint, CGRect)
     case resize(Handle, CGRect)
     case draw
+    case cut(Int)     // a cut line between two pieces is being moved
+    case addCut       // a click in the split mode adds a cut where it lands
 }
 
 /// Shows the base image, the dimmed surroundings, the selection and its marks.
@@ -49,6 +52,11 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     private(set) var current: Annotation?
     private(set) var blurred: CGImage?
     private(set) var tool: Tool?
+    /// Split into pieces: rows (image pixels, sorted, inside the selection) where one piece ends and the next one
+    /// begins. nil = one picture. Moving a cut changes both pieces next to it; there is no limit on the height.
+    private(set) var cuts: [CGFloat]?
+    /// Height the automatic split aims at, in pixels: the pieces stay readable when a chat shrinks long pictures.
+    static let maxPiece = 1500
     private var undoStack: [[Annotation]] = []
     private var redoStack: [[Annotation]] = []
     private var colorIndex = Settings.markColor
@@ -65,6 +73,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     private let imageView: ImageLayerView
     private let marksView = MarksView()
+    private let splitView = SplitView()
     private let chrome = ChromeView()
     private var toolbar: ToolbarView!
     private var picker: StylePicker!
@@ -105,7 +114,10 @@ final class CanvasView: NSView, NSTextFieldDelegate {
             selection = imageBounds
         }
         marksView.canvas = self
-        toolbar = ToolbarView(record: mode == .capture,
+        splitView.canvas = self
+        splitView.isHidden = true
+        toolbar = ToolbarView(record: mode == .capture, split: mode == .editResult,
+                              onSplit: { [weak self] in self?.toggleSplit(via: "button") },
                               onTool: { [weak self] t in self?.setTool(t, via: "button") },
                               onStyle: { [weak self] in self?.togglePicker() },
                               onUndo: { [weak self] in self?.undo() },
@@ -118,7 +130,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         picker = StylePicker(onColor: { [weak self] i in self?.setColor(i) },
                              onSize: { [weak self] i in self?.setSize(i) })
         picker.isHidden = true
-        for v in [imageView, marksView, chrome, toolbar!, picker!, sizeLabel] as [NSView] { addSubview(v) }
+        for v in [imageView, marksView, chrome, splitView, toolbar!, picker!, sizeLabel] as [NSView] { addSubview(v) }
         chrome.frame = bounds
         sizeLabel.isHidden = true
         if mode == .scrollSelect {
@@ -211,6 +223,8 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         } else {
             marksView.isHidden = true
         }
+        splitView.isHidden = cuts == nil || sv == nil
+        if !splitView.isHidden { splitView.frame = bounds; splitView.needsDisplay = true }
         toolbar.isHidden = !(isEditing && !reshaping)
         if toolbar.isHidden && !picker.isHidden { picker.isHidden = true; toolbar.setStyleOpen(false) }
         if !toolbar.isHidden, let sv { placeToolbar(sv) }
@@ -263,7 +277,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
             Log.info("editor", "tool \(t.map { "\($0)" } ?? "select") via \(via)")
         }
         tool = t
-        toolbar.show(tool: tool)
+        toolbar.show(tool: tool, split: cuts != nil)
         if tool == .blur { prepareBlur() }
         refresh()
         if let w = window { updateCursor(convert(w.mouseLocationOutsideOfEventStream, from: nil)) }
@@ -294,7 +308,8 @@ final class CanvasView: NSView, NSTextFieldDelegate {
             if selection == nil && mode == .capture { Usage.count("select.enter") }
         }
         let marks = Dictionary(grouping: annotations, by: { "\($0.tool)" }).map { "\($0.key)×\($0.value.count)" }.sorted()
-        let sel = selection.map { "\(Int($0.width))×\(Int($0.height)) px" } ?? (hover != nil ? "the hovered window" : "none")
+        var sel = selection.map { "\(Int($0.width))×\(Int($0.height)) px" } ?? (hover != nil ? "the hovered window" : "none")
+        if cuts != nil { sel += " in \(pieceCount) pieces" }
         Log.info("editor", String(format: "%@ via %@ after %.1f s (%@); selection %@; marks: %@", kind, via, seconds, "\(mode)",
                                   sel, marks.isEmpty ? "none" : marks.joined(separator: " ")))
         onFinish?(o)
@@ -379,12 +394,88 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         return Renderer.export(base: base, selection: sel, annotations: annotations, blurred: blurred)
     }
 
+    /// The final image cut into pieces at the cuts (one piece when not split; none when there is nothing to export).
+    func renderPieces() -> [CGImage] {
+        guard let img = render() else { return [] }
+        let top = (selection ?? hover ?? imageBounds).integral.minY
+        let rows = (cuts ?? []).map { Int(($0 - top).rounded()) }.filter { $0 > 0 && $0 < img.height }
+        var pieces: [CGImage] = []
+        var y = 0
+        for r in rows + [img.height] where r > y {
+            if let p = img.cropping(to: CGRect(x: 0, y: y, width: img.width, height: r - y)) { pieces.append(p) }
+            y = r
+        }
+        return pieces.isEmpty ? [img] : pieces
+    }
+
+    // MARK: split into pieces
+
+    var pieceCount: Int { (cuts?.count ?? 0) + 1 }
+
+    /// Even pieces of at most about `maxPiece` rows, each cut moved to a gap between lines nearby.
+    private func autoCuts() -> [CGFloat] {
+        guard let sel = selection?.integral, let crop = base.cropping(to: sel) else { return [] }
+        return Slicer.cuts(crop, maxPiece: Self.maxPiece).map { sel.minY + CGFloat($0) }
+    }
+
+    /// C in the result editor: split the picture into pieces, or put it back together.
+    func toggleSplit(via: String) {
+        guard isEditing else { return }
+        endTextEditing()
+        if cuts != nil {
+            cuts = nil
+            Usage.count("split.off")
+            Log.info("editor", "split off via \(via)")
+            setTool(.arrow)
+            return
+        }
+        cuts = autoCuts()
+        Usage.count("split.on.\(via)")
+        Log.info("editor", "split into \(pieceCount) pieces via \(via)")
+        setTool(nil)   // clicks now add cuts instead of drawing
+        showNotice(cuts!.isEmpty
+            ? "Снимок короткий, резать не нужно. Клик по снимку — добавить разрез.  C — выйти"
+            : "Разрезано на части: \(pieceCount). Линии можно тянуть, клик — новый разрез, линию к соседней — убрать. ⌘C — скопировать части, C — выйти")
+    }
+
+    /// ⌘⇧C: copy in pieces at once (split automatically unless the cuts were already set by hand).
+    private func copySplit() {
+        guard mode != .scrollSelect, isEditing else { return }
+        if cuts == nil { cuts = autoCuts() }
+        finish(.copy, via: "cmdShiftC")
+    }
+
+    /// Index of the cut line under a view point, if any.
+    private func cutIndex(at p: CGPoint, in sv: CGRect) -> Int? {
+        guard let cuts, p.x >= sv.minX - 7, p.x <= sv.maxX + 7 else { return nil }
+        let near = cuts.enumerated().map { ($0.offset, abs(toView(CGPoint(x: 0, y: $0.element)).y - p.y)) }
+            .filter { $0.1 <= 6 }
+        return near.min { $0.1 < $1.1 }?.0
+    }
+
+    /// Cuts outside the selection (after its frame was changed) are dropped.
+    private func trimCuts() {
+        guard let sel = selection, let c = cuts else { return }
+        cuts = c.filter { $0 > sel.minY && $0 < sel.maxY }
+    }
+
     /// For self-tests.
     func debugSet(selection: CGRect, annotations: [Annotation], tool: Tool?) {
         self.selection = selection
         self.annotations = annotations
         setTool(tool)
         if annotations.contains(where: { $0.tool == .blur }) { prepareBlur() }
+        refresh()
+    }
+    func debugMoveCut(_ i: Int, to y: CGFloat) {
+        guard var c = cuts, i < c.count else { return }
+        c[i] = y
+        cuts = c
+        refresh()
+    }
+    func debugScroll(to f: CGFloat) {
+        let lowest = bounds.height - bottomMargin - imageRect.height
+        imageRect.origin.y = topMargin + (lowest - topMargin) * f
         refresh()
     }
     func debugOpenPicker() { if picker.isHidden { togglePicker() } }
@@ -540,9 +631,12 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         guard isEditing, let sel = selection else { drag = .select(p); return }
         let sv = toView(sel)
         if let h = handle(at: p, in: sv) { drag = .resize(h, sel); return }
+        if let i = cutIndex(at: p, in: sv) { drag = .cut(i); return }
         if e.clickCount == 2, sv.contains(p), tool != .text, tool != .counter { current = nil; finish(.copy, via: "doubleClick"); return }
         if sv.contains(p) {
             switch tool {
+            case nil where cuts != nil:
+                drag = .addCut
             case nil:
                 drag = .move(p, sel)
                 NSCursor.closedHand.set()
@@ -604,7 +698,12 @@ final class CanvasView: NSView, NSTextFieldDelegate {
                 c.end = ip
             }
             current = c
-        case .none:
+        case .cut(let i):
+            guard var c = cuts, let sel = selection, i < c.count else { break }
+            let lo = i > 0 ? c[i - 1] : sel.minY, hi = i + 1 < c.count ? c[i + 1] : sel.maxY
+            c[i] = min(max(lo, toImage(p).y.rounded()), hi)
+            cuts = c
+        case .none, .addCut:
             return
         }
         refresh()
@@ -652,11 +751,28 @@ final class CanvasView: NSView, NSTextFieldDelegate {
             if !isUsable(selection) {
                 selection = orig   // an edge dragged onto the opposite one
             } else if dragging, let sel = selection {
+                trimCuts()
                 Usage.count("frame.resize")
                 Log.info("editor", "frame resized to \(Int(sel.width))×\(Int(sel.height)) px")
             }
         case .move:
             if dragging { Usage.count("frame.move") }
+        case .cut(let i):
+            guard dragging, var c = cuts, let sel = selection, i < c.count else { break }
+            // Dropped onto its neighbor (or the edge): the two pieces become one.
+            let lo = i > 0 ? c[i - 1] : sel.minY, hi = i + 1 < c.count ? c[i + 1] : sel.maxY
+            let merge = c[i] - lo < 8 || hi - c[i] < 8
+            if merge { c.remove(at: i); cuts = c }
+            Usage.count(merge ? "split.merge" : "split.move")
+            Log.info("editor", merge ? "cut removed: \(c.count + 1) pieces" : "cut moved")
+        case .addCut:
+            guard !dragging, var c = cuts, let sel = selection else { break }
+            let y = toImage(location(e)).y.rounded()
+            guard y - sel.minY >= 8, sel.maxY - y >= 8, !c.contains(where: { abs($0 - y) < 8 }) else { break }
+            c.append(y)
+            cuts = c.sorted()
+            Usage.count("split.add")
+            Log.info("editor", "cut added: \(c.count + 1) pieces")
         default:
             break
         }
@@ -716,9 +832,10 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         guard isEditing, let sel = selection else { NSCursor.crosshair.set(); return }
         let sv = toView(sel)
         if let h = handle(at: p, in: sv) { Self.resizeCursor(h).set(); return }
+        if cutIndex(at: p, in: sv) != nil { NSCursor.resizeUpDown.set(); return }
         if sv.contains(p) {
             switch tool {
-            case nil: NSCursor.openHand.set()
+            case nil: (cuts != nil ? NSCursor.crosshair : NSCursor.openHand).set()
             case .text?: NSCursor.iBeam.set()
             default: NSCursor.crosshair.set()
             }
@@ -780,13 +897,16 @@ final class CanvasView: NSView, NSTextFieldDelegate {
             if !picker.isHidden { togglePicker() } else { finish(.cancel, via: "esc") }
         case kVK_Return, kVK_ANSI_KeypadEnter:
             if mode != .scrollSelect { finish(.copy, via: "enter") }
+        case kVK_ANSI_C where cmd && shift:
+            copySplit()
         case kVK_ANSI_C where cmd:
             if mode != .scrollSelect { finish(.copy, via: "cmdC") }
         case kVK_ANSI_S where cmd:
             if mode != .scrollSelect { finish(.save, via: "cmdS") }
         case kVK_ANSI_Z where cmd:
             if shift { redo() } else { undo() }
-        case kVK_ANSI_C where !cmd && isEditing: setTool(nil, via: "key")
+        case kVK_ANSI_C where !cmd && isEditing:
+            if mode == .editResult { toggleSplit(via: "key") } else { setTool(nil, via: "key") }
         case kVK_ANSI_V where !cmd && isEditing: startRecord(via: "key")
         case kVK_ANSI_A where !cmd && isEditing: setTool(.arrow, via: "key")
         case kVK_ANSI_L where !cmd && isEditing: setTool(.line, via: "key")
@@ -822,22 +942,63 @@ final class MarkTextField: NSTextField {
 
 // MARK: - Layers
 
-/// Shows the frozen screenshot / stitched image as a layer (GPU, no redraw cost).
+/// Shows the frozen screenshot / stitched image as layers (GPU, no redraw cost). A layer can't hold a picture
+/// taller than the GPU's texture limit (16 384 px), and a long scrolling capture can be 60 000 rows, so the
+/// picture is shown as stacked strips of at most 8 192 rows each.
 final class ImageLayerView: NSView {
-    var image: CGImage { didSet { layer?.contents = image } }
+    var image: CGImage { didSet { retile() } }
+    private var tiles: [(layer: CALayer, rows: CGRect)] = []
+    private static let tileRows = 8192
+
     init(image: CGImage) {
         self.image = image
         super.init(frame: .zero)
         wantsLayer = true
         layerContentsRedrawPolicy = .never
-        layer?.contents = image
-        layer?.contentsGravity = .resize
-        layer?.minificationFilter = .trilinear
+        retile()
     }
     required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
     override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() { layer?.contents = image }
+    override func updateLayer() {}
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func retile() {
+        for t in tiles { t.layer.removeFromSuperlayer() }
+        tiles = []
+        var y = 0
+        while y < image.height {
+            let rows = CGRect(x: 0, y: y, width: image.width, height: min(Self.tileRows, image.height - y))
+            let l = CALayer()
+            l.contents = image.height <= Self.tileRows ? image : image.cropping(to: rows)
+            l.contentsGravity = .resize
+            l.minificationFilter = .trilinear
+            l.actions = ["position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "contents": NSNull()]
+            layer?.addSublayer(l)
+            tiles.append((l, rows))
+            y += Self.tileRows
+        }
+        placeTiles()
+    }
+
+    private func placeTiles() {
+        guard image.height > 0 else { return }
+        let k = bounds.height / CGFloat(image.height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // The layer tree isn't flipped like the view: count from the top by hand.
+        let flipped = layer?.isGeometryFlipped ?? false
+        for t in tiles {
+            let top = t.rows.minY * k, h = t.rows.height * k
+            t.layer.frame = CGRect(x: 0, y: flipped ? top : bounds.height - top - h, width: bounds.width, height: h)
+        }
+        CATransaction.commit()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        placeTiles()
+    }
 }
 
 /// Dim outside the selection, selection border, handles, hovered-window outline.
@@ -882,6 +1043,54 @@ final class ChromeView: NSView {
         let k = CGMutablePath()
         for p in handles { k.addEllipse(in: CGRect(x: p.x - 4, y: p.y - 4, width: 8, height: 8)) }
         knobs.path = k
+    }
+}
+
+/// Split mode: the cut lines with a grip in the middle, and each piece's number and height.
+final class SplitView: NSView {
+    weak var canvas: CanvasView?
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let c = canvas, let sel = c.selection, let cuts = c.cuts else { return }
+        let sv = c.toView(sel)
+        let accent = NSColor.controlAccentColor
+        for y in cuts {
+            let vy = (c.toView(CGPoint(x: 0, y: y)).y).rounded() + 0.5
+            guard vy > bounds.minY - 10, vy < bounds.maxY + 10 else { continue }
+            let line = NSBezierPath()
+            line.move(to: CGPoint(x: sv.minX, y: vy))
+            line.line(to: CGPoint(x: sv.maxX, y: vy))
+            NSColor.white.setStroke()
+            line.lineWidth = 3
+            line.stroke()
+            accent.setStroke()
+            line.lineWidth = 1.5
+            line.setLineDash([7, 4], count: 2, phase: 0)
+            line.stroke()
+            let grip = NSBezierPath(roundedRect: CGRect(x: sv.midX - 18, y: vy - 5, width: 36, height: 10), xRadius: 5, yRadius: 5)
+            accent.setFill()
+            grip.fill()
+            NSColor.white.setStroke()
+            grip.lineWidth = 1.5
+            grip.stroke()
+        }
+        // Piece labels: number and height, in the top-left corner of each piece.
+        let edges = [sel.minY] + cuts + [sel.maxY]
+        let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        for i in 0..<(edges.count - 1) {
+            let top = c.toView(CGPoint(x: 0, y: edges[i])).y
+            let bottom = c.toView(CGPoint(x: 0, y: edges[i + 1])).y
+            guard bottom > bounds.minY, top < bounds.maxY, bottom - top > 20 else { continue }
+            let text = NSAttributedString(string: "\(i + 1) из \(edges.count - 1) · \(Int(edges[i + 1] - edges[i])) px",
+                                          attributes: [.font: font, .foregroundColor: NSColor.white])
+            let ts = text.size()
+            let box = CGRect(x: sv.minX + 8, y: max(top, bounds.minY + 4) + 8, width: ts.width + 14, height: ts.height + 6)
+            NSColor(white: 0.08, alpha: 0.82).setFill()
+            NSBezierPath(roundedRect: box, xRadius: box.height / 2, yRadius: box.height / 2).fill()
+            text.draw(at: CGPoint(x: box.minX + 7, y: box.minY + 3))
+        }
     }
 }
 

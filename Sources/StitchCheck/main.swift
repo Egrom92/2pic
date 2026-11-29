@@ -348,7 +348,36 @@ func runUnrelated() -> Bool {
     return wrong == 0
 }
 
+/// Cutting a tall picture into pieces: even heights (no 1500 + 60), cuts in gaps, not through text.
+func runSlicer() -> Bool {
+    var ok = true
+    for (h, seed) in [(1560, UInt64(40)), (1499, 41), (3001, 42), (9000, 43), (16000, 44), (40000, 45)] {
+        let page = makePage(width: 900, height: h, seed: seed)
+        let cuts = Slicer.cuts(page, maxPiece: 1500)
+        let edges = [0] + cuts + [h]
+        let pieces = zip(edges.dropFirst(), edges).map { $0 - $1 }
+        let want = Int((Double(h) / 1500).rounded(.up))
+        // A cut is clean if it misses every word: both rows next to it are a gap, or run through a picture
+        // (a colored block: two edges), never through a line of text (many edges).
+        let ctx = CGContext(data: nil, width: page.width, height: h, bitsPerComponent: 8, bytesPerRow: page.width,
+                            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+        ctx.draw(page, in: CGRect(x: 0, y: 0, width: page.width, height: h))
+        let px = ctx.data!.bindMemory(to: UInt8.self, capacity: page.width * h)
+        let flat = { (row: Int) -> Bool in (1..<page.width).filter { px[row * page.width + $0] != px[row * page.width + $0 - 1] }.count <= 2 }
+        let dirty = cuts.filter { !(flat($0 - 1) && flat($0)) }.count
+        // Each cut may move 8 % of a piece (at most 120 px) to find a gap: a piece is off by twice that at worst.
+        let avg = h / max(1, want), slack = min(avg * 8 / 100, 120) * 2 + 1
+        let even = pieces.allSatisfy { abs($0 - avg) <= slack }
+        let good = pieces.count == want && even && (pieces.max() ?? 0) <= 1500 * 6 / 5 && dirty == 0
+        print("  slicer \(h) px: \(pieces.map(String.init).joined(separator: " + ")) — \(good ? "OK" : "BAD")"
+              + (dirty > 0 ? ", cut(s) through content at \(cuts.filter { !(flat($0 - 1) && flat($0)) })" : ""))
+        ok = ok && good
+    }
+    return ok
+}
+
 var allOK = true
+allOK = runSlicer() && allOK
 allOK = runSidebar() && allOK
 allOK = run(name: "browser-like", pageH: 9000, viewH: 1400, header: 120, footer: 60, steps: [700], seed: 1) && allOK
 allOK = run(name: "no header", pageH: 5000, viewH: 1000, header: 0, footer: 0, steps: [500, 430, 610], seed: 2) && allOK
