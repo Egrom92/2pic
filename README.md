@@ -113,6 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/Egrom92/2pic/main/uninstall.sh | ba
 ## Другие программы
 
 - [Oops](https://eglibyte.ee/ru/oops.html) — исправляет текст, набранный не в той раскладке
+- [Täpp](https://eglibyte.ee/ru/tapp.html) — эстонские буквы ü õ ö ä в английской раскладке
 - [Peekaboo](https://eglibyte.ee/ru/peekaboo.html) — прячет лишние значки в строке меню
 - [Magpie](https://eglibyte.ee/ru/magpie.html) — помнит всё, что вы копировали
 - [Lark](https://eglibyte.ee/ru/lark.html) — звук, микрофон и пауза для всего, что играет
